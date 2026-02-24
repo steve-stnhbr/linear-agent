@@ -1,5 +1,28 @@
 import { compact } from "./utils.js";
 
+function debugLog(config, message, metadata = null) {
+  if (!config?.debug) {
+    return;
+  }
+
+  if (metadata && typeof metadata === "object") {
+    console.log(`[linear][debug] ${message}`, metadata);
+    return;
+  }
+
+  console.log(`[linear][debug] ${message}`);
+}
+
+function extractOperationName(query) {
+  const text = String(query || "");
+  const match = text.match(/\b(query|mutation)\s+([A-Za-z0-9_]+)/);
+  if (!match?.[2]) {
+    return "UnknownOperation";
+  }
+
+  return match[2];
+}
+
 function formatGraphQlErrors(errors) {
   if (!Array.isArray(errors) || errors.length === 0) {
     return "Unknown GraphQL error.";
@@ -19,6 +42,12 @@ function formatGraphQlErrors(errors) {
 }
 
 export async function linearRequest(config, query, variables = {}) {
+  const operationName = extractOperationName(query);
+  debugLog(config, "Sending request", {
+    operationName,
+    variableKeys: Object.keys(variables || {})
+  });
+
   const response = await fetch(config.linearApiUrl, {
     method: "POST",
     headers: {
@@ -30,14 +59,26 @@ export async function linearRequest(config, query, variables = {}) {
 
   if (!response.ok) {
     const bodyText = await response.text();
+    debugLog(config, "HTTP error from Linear API", {
+      operationName,
+      status: response.status,
+      bodyText: bodyText.slice(0, 1200)
+    });
     throw new Error(`Linear API request failed (${response.status}): ${bodyText}`);
   }
 
   const body = await response.json();
   if (body.errors?.length) {
+    debugLog(config, "GraphQL errors from Linear API", {
+      operationName,
+      errors: body.errors
+    });
     throw new Error(formatGraphQlErrors(body.errors));
   }
 
+  debugLog(config, "Linear request succeeded", {
+    operationName
+  });
   return body.data;
 }
 

@@ -65,6 +65,10 @@ function debugLog(...args) {
   }
 }
 
+function infoLog(...args) {
+  console.log("[server]", ...args);
+}
+
 const server = createServer(async (request, response) => {
   if (request.method === "GET" && request.url === "/health") {
     sendJson(response, 200, { ok: true });
@@ -105,10 +109,27 @@ const server = createServer(async (request, response) => {
     return;
   }
 
+  infoLog("webhook received", {
+    deliveryId,
+    type: payload?.type || "",
+    action: payload?.action || "",
+    issueId: payload?.data?.issueId || "",
+    commentId: payload?.data?.id || ""
+  });
+  debugLog("webhook payload", payload);
+
   sendJson(response, 200, { ok: true });
 
   try {
     const result = await handleLinearEvent(config, payload);
+    infoLog("webhook processed", {
+      deliveryId,
+      ignored: Boolean(result?.ignored),
+      action: result?.action || "",
+      issue: result?.issue || "",
+      reason: result?.reason || "",
+      error: result?.error || ""
+    });
     debugLog("event processed", result);
   } catch (error) {
     console.error("Unhandled event processing error:", error);

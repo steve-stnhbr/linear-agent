@@ -1,6 +1,34 @@
 import { compact, ensureArray, truncate } from "./utils.js";
 import { getPromptTemplate } from "./prompts.js";
 
+const ISSUE_BEST_PRACTICES = Object.freeze([
+  "State the user or business problem and target outcome in plain language.",
+  "Define scope boundaries explicitly; include non-goals when helpful.",
+  "List concrete functional requirements and key edge cases.",
+  "Include measurable acceptance criteria that can be tested objectively.",
+  "Call out dependencies, assumptions, and relevant constraints.",
+  "Describe rollout and validation expectations when rollout risk exists.",
+  "Keep content implementation-ready and remove unresolved ambiguity when possible."
+]);
+
+const ISSUE_PREFERRED_SECTIONS = Object.freeze([
+  "Summary",
+  "Problem",
+  "Scope",
+  "Requirements",
+  "Acceptance Criteria",
+  "Dependencies and Constraints",
+  "Rollout and Validation",
+  "Risks and Open Questions"
+]);
+
+function buildIssueAuthoringContext() {
+  return {
+    best_practices: ISSUE_BEST_PRACTICES,
+    preferred_sections: ISSUE_PREFERRED_SECTIONS
+  };
+}
+
 function extractTextContent(messageContent) {
   if (!messageContent) {
     return "";
@@ -289,7 +317,8 @@ export async function generateIssueUpdate(config, issue, instruction, runtime = 
   const prompt = JSON.stringify(
     {
       edit_instruction: truncate(instruction, 2000),
-      issue: buildIssueContext(issue)
+      issue: buildIssueContext(issue),
+      issue_authoring_context: buildIssueAuthoringContext()
     },
     null,
     2
@@ -308,18 +337,24 @@ export async function generateIssueUpdateFromOptionSelections(
   issue,
   selectedOptions,
   userContext = "",
-  runtime = null
+  runtime = null,
+  options = {}
 ) {
   const systemPrompt = getPromptTemplate(config, "issue_update_from_decisions_system");
+  const executionPhase = compact(options.executionPhase) || "planning";
+  const qualityGoal = compact(options.qualityGoal);
   const prompt = JSON.stringify(
     {
       user_context: truncate(userContext, 2000),
+      execution_phase: executionPhase,
+      quality_goal: qualityGoal,
       issue: buildIssueContext(issue),
       accepted_decisions: ensureArray(selectedOptions).map((option) => ({
         id: option.id,
         title: option.title,
         description: option.description
-      }))
+      })),
+      issue_authoring_context: buildIssueAuthoringContext()
     },
     null,
     2

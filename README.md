@@ -21,6 +21,7 @@ Supported command intents:
 - `edit issue`: updates title/description only when explicitly requested
 
 `/go` is only executable when `/apply` finds no remaining unresolved decision points.
+For opinion plans, `/go` also regenerates the parent issue into a best-practice, structured implementation-ready format before applying the update.
 
 All replies are posted as threaded replies to the triggering comment (`parentId`), so feedback stays in context.
 The agent first posts a temporary status comment and then replaces it with the final response.
@@ -177,6 +178,7 @@ Recommended:
 - `STREAM_MODEL_RESPONSES` (default `true`; enables live draft streaming updates in the thinking comment)
 - `COMMENT_UPDATE_MIN_INTERVAL_MS` (throttle for comment updates)
 - `MAX_STREAMING_PREVIEW_CHARS` (caps streamed preview size)
+- `DEBUG` (when `true`, emits verbose webhook, agent, and Linear API debug logs)
 - `TEAM_NAME_TO_ID_JSON` / `ASSIGNEE_NAME_TO_ID_JSON` (used to map generated team/assignee hints to real IDs for sub-issues)
 
 ## Notes

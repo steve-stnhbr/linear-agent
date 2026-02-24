@@ -67,7 +67,22 @@ Return strict JSON:
   issue_update_system: `
 You update a software issue only as instructed by a human reviewer.
 Preserve intent and add specificity.
-Do not invent product requirements unrelated to the request.
+You will receive \`issue_authoring_context\` with best-practice guidance and preferred sections. Apply it.
+
+Rules:
+- Do not invent product requirements unrelated to the request.
+- Keep description structured and implementation-ready.
+- Use explicit Markdown section headers when applicable:
+  ## Summary
+  ## Problem
+  ## Scope
+  ## Requirements
+  ## Acceptance Criteria
+  ## Dependencies and Constraints
+  ## Rollout and Validation
+  ## Risks and Open Questions
+- Keep acceptance criteria measurable and testable.
+- Preserve valid existing details and remove ambiguity where possible.
 
 Return strict JSON:
 {
@@ -79,11 +94,25 @@ If title should remain unchanged, return existing title.
   `.trim(),
   issue_update_from_decisions_system: `
 You are applying accepted issue decisions to produce an updated parent issue.
+You will receive \`issue_authoring_context\` with best-practice guidance and preferred sections. Apply it.
+
 Rules:
-- Implement all selected EDIT_ISSUE decisions.
-- Keep the issue concise and implementation-ready.
+- Implement all accepted decisions.
+- Keep the issue concise, structured, and implementation-ready.
 - Preserve existing relevant details.
 - Do not include unchecked options.
+- Resolve contradictions introduced by previous drafts.
+- Use explicit Markdown section headers when applicable:
+  ## Summary
+  ## Problem
+  ## Scope
+  ## Requirements
+  ## Acceptance Criteria
+  ## Dependencies and Constraints
+  ## Rollout and Validation
+  ## Risks and Open Questions
+- Ensure acceptance criteria are objective and verifiable.
+- In \`execution_phase = "go_execute"\`, prioritize completeness and delivery readiness.
 
 Return strict JSON:
 {

@@ -7,7 +7,6 @@ import {
 } from "./ai.js";
 import { CommandKind, parseAgentCommand } from "./commands.js";
 import {
-  buildThreadReplyInput,
   createComment,
   createIssue,
   fetchComment,
@@ -20,6 +19,19 @@ import { compact, ensureArray, isLikelyId, truncate } from "./utils.js";
 
 const BOT_COMMENT_TTL_MS = 24 * 60 * 60 * 1000;
 const botCommentCache = new Map();
+
+function debugLog(config, message, metadata = null) {
+  if (!config?.debug) {
+    return;
+  }
+
+  if (metadata && typeof metadata === "object") {
+    console.log(`[agent][debug] ${message}`, metadata);
+    return;
+  }
+
+  console.log(`[agent][debug] ${message}`);
+}
 
 function pruneBotCommentCache() {
   const now = Date.now();
@@ -119,6 +131,34 @@ function normalizeReplyPayload(payload) {
   return asReply(String(payload || ""));
 }
 
+function formatContextualQuestion(question, findings = []) {
+  const text = compact(question);
+  if (!text) {
+    return "";
+  }
+
+  if (/\b(context|because|impact|blocks|needed to|required to)\b/i.test(text)) {
+    return text;
+  }
+
+  const anchor = ensureArray(findings).find((finding) => compact(finding?.title || finding?.problem));
+  const anchorText = compact(anchor?.title || anchor?.problem || "implementation scope and acceptance criteria");
+  return `${text} Context: this blocks finalizing ${anchorText}.`;
+}
+
+function pushOpenQuestions(lines, pendingOpinion) {
+  const questions = ensureArray(pendingOpinion?.followUpQuestions).map((value) => compact(value)).filter(Boolean);
+  if (questions.length === 0) {
+    return;
+  }
+
+  lines.push("");
+  lines.push("Open questions (with context):");
+  for (const question of questions) {
+    lines.push(`- ${formatContextualQuestion(question, pendingOpinion?.findings || [])}`);
+  }
+}
+
 function formatDecisionBlock(finding, index) {
   const lines = [];
   const decisionNumber = numericSuffix(finding?.id, "F", index + 1);
@@ -149,17 +189,14 @@ function formatDecisionReviewReply(issue, pendingOpinion, agentHandle, commentMo
       `Reply with \`@${agentHandle} /apply\` to preview a plan from checked options, or \`@${agentHandle} /apply O1 O2\` to choose IDs directly.`,
       "",
       `Decisions are posted as separate comments below.`,
-      "",
-      `Reply with \`@${agentHandle} <feedback>\` to refine this decision list, then \`/apply\` to preview execution, then \`/go\` to execute.`
+      ""
     ];
 
-    if (pendingOpinion.followUpQuestions.length > 0) {
-      primaryLines.splice(primaryLines.length - 2, 0, "Open questions:");
-      for (const question of pendingOpinion.followUpQuestions) {
-        primaryLines.splice(primaryLines.length - 2, 0, `- ${question}`);
-      }
-      primaryLines.splice(primaryLines.length - 2, 0, "");
-    }
+    pushOpenQuestions(primaryLines, pendingOpinion);
+    primaryLines.push("");
+    primaryLines.push(
+      `Reply with \`@${agentHandle} <feedback>\` to refine this decision list, then \`/apply\` to preview execution, then \`/go\` to execute.`
+    );
 
     const decisionBodies = pendingOpinion.findings.map((finding, index) => {
       const decisionNumber = numericSuffix(finding?.id, "F", index + 1);
@@ -187,13 +224,7 @@ function formatDecisionReviewReply(issue, pendingOpinion, agentHandle, commentMo
     lines.push("");
   }
 
-  if (pendingOpinion.followUpQuestions.length > 0) {
-    lines.push("");
-    lines.push("Open questions:");
-    for (const question of pendingOpinion.followUpQuestions) {
-      lines.push(`- ${question}`);
-    }
-  }
+  pushOpenQuestions(lines, pendingOpinion);
 
   lines.push("");
   lines.push(`Reply with \`@${agentHandle} <feedback>\` to refine this decision list, then \`/apply\` to preview execution, then \`/go\` to execute.`);
@@ -266,6 +297,7 @@ function formatApplyPlanReply(issue, applyPlan, agentHandle) {
       if (applyPlan.proposedIssueUpdate.changeSummary) {
         lines.push(`  - ${applyPlan.proposedIssueUpdate.changeSummary}`);
       }
+      lines.push("  - `/go` will finalize this into a fully structured, implementation-ready issue using issue-authoring best practices.");
     } else {
       lines.push("- Planned parent issue update: none.");
     }
@@ -414,13 +446,8 @@ function formatOpinionApplyReply(
       lines.push("");
     }
 
-    if (remainingReview.followUpQuestions?.length > 0) {
-      lines.push("Open questions:");
-      for (const question of remainingReview.followUpQuestions) {
-        lines.push(`- ${question}`);
-      }
-      lines.push("");
-    }
+    pushOpenQuestions(lines, remainingReview);
+    lines.push("");
 
     lines.push(
       `Reply with \`@${agentHandle} /apply\` to preview the next step (or \`@${agentHandle} /apply O1 O2\` to choose IDs directly).`
@@ -562,7 +589,11 @@ function extractCheckedIdsFromCommentBody(body, idPrefixPattern = /^[OS]\d+$/i) 
   return ids;
 }
 
-async function resolveThreadParentId(config, eventData) {
+function getDirectReplyParentId(eventData) {
+  return compact(eventData?.id);
+}
+
+async function resolveThreadRootParentId(config, eventData) {
   const candidateParent = compact(eventData?.parent?.id) || compact(eventData?.parentId);
   if (!candidateParent) {
     return compact(eventData?.id);
@@ -871,36 +902,200 @@ function attachSourceCommentIds(issueId, kind, baseCommentId, additionalCommentI
 }
 
 async function createThreadReply(config, issueId, parentCommentId, body) {
-  const input = buildThreadReplyInput(issueId, parentCommentId, body);
-  const created = await createComment(config, input);
-  rememberBotCommentId(created?.id);
-  return created;
+  const compactBody = compact(body);
+  const parentId = compact(parentCommentId);
+  const inputVariants = parentId
+    ? [
+        { parentId, body: compactBody },
+        { issueId, parentId, body: compactBody }
+      ]
+    : [{ issueId, body: compactBody }];
+  let lastError = null;
+
+  for (const input of inputVariants) {
+    try {
+      const created = await createComment(config, input);
+      rememberBotCommentId(created?.id);
+      debugLog(config, "Created comment reply", {
+        commentId: created?.id || "",
+        issueId,
+        parentId: input.parentId || "",
+        hasIssueId: Boolean(input.issueId)
+      });
+      return created;
+    } catch (error) {
+      lastError = error;
+      debugLog(config, "Comment reply variant failed", {
+        issueId,
+        parentId: input.parentId || "",
+        hasIssueId: Boolean(input.issueId),
+        error: error?.message || String(error)
+      });
+    }
+  }
+
+  throw lastError || new Error("Comment creation failed for all input variants.");
+}
+
+function buildParentCandidates(preferredParentId, fallbackParentId) {
+  const ordered = [preferredParentId, fallbackParentId]
+    .map((value) => compact(value))
+    .filter(Boolean);
+
+  const seen = new Set();
+  const unique = [];
+  for (const value of ordered) {
+    if (seen.has(value)) {
+      continue;
+    }
+    seen.add(value);
+    unique.push(value);
+  }
+
+  if (unique.length === 0) {
+    unique.push("");
+  }
+
+  return unique;
+}
+
+function shouldRetryParentError(error) {
+  const message = compact(error?.message || String(error)).toLowerCase();
+  if (!message) {
+    return false;
+  }
+
+  return (
+    message.includes("incorrect parent") ||
+    message.includes("argument validation error") ||
+    message.includes("commentcreate returned success=false")
+  );
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function createThreadReplyWithParentFallback(
+  config,
+  issueId,
+  parentCandidates,
+  body,
+  options = {}
+) {
+  const maxAttemptsPerParent = Math.max(
+    1,
+    Number.parseInt(options.maxAttemptsPerParent || "4", 10) || 4
+  );
+  const retryDelayMs = Math.max(20, Number.parseInt(options.retryDelayMs || "180", 10) || 180);
+  const allowIssueRootFallback = Boolean(options.allowIssueRootFallback);
+  let lastError = null;
+  debugLog(config, "Attempting threaded reply", {
+    issueId,
+    parentCandidates,
+    allowIssueRootFallback,
+    maxAttemptsPerParent,
+    retryDelayMs
+  });
+
+  for (const parentId of parentCandidates) {
+    for (let attempt = 1; attempt <= maxAttemptsPerParent; attempt += 1) {
+      try {
+        const created = await createThreadReply(config, issueId, parentId, body);
+        debugLog(config, "Threaded reply succeeded", {
+          issueId,
+          parentId,
+          attempt
+        });
+        return {
+          created,
+          parentId
+        };
+      } catch (error) {
+        lastError = error;
+        const canRetry = shouldRetryParentError(error) && attempt < maxAttemptsPerParent;
+        debugLog(config, "Threaded reply attempt failed", {
+          issueId,
+          parentId,
+          attempt,
+          canRetry,
+          error: error?.message || String(error)
+        });
+        if (!canRetry) {
+          break;
+        }
+        await sleep(retryDelayMs * attempt);
+      }
+    }
+  }
+
+  if (allowIssueRootFallback && !parentCandidates.includes("")) {
+    try {
+      const created = await createThreadReply(config, issueId, "", body);
+      debugLog(config, "Fell back to issue-root comment", {
+        issueId
+      });
+      return {
+        created,
+        parentId: ""
+      };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
+  throw lastError || new Error("Failed to create thread reply.");
 }
 
 async function updateThreadReply(config, commentId, body) {
   return updateComment(config, commentId, { body: compact(body) });
 }
 
-async function createStatusController(config, issue, issueId, parentCommentId) {
+async function createStatusController(
+  config,
+  issue,
+  issueId,
+  preferredParentCommentId,
+  fallbackParentCommentId = ""
+) {
+  const parentCandidates = buildParentCandidates(preferredParentCommentId, fallbackParentCommentId);
+  debugLog(config, "Creating status controller", {
+    issueId,
+    preferredParentCommentId,
+    fallbackParentCommentId,
+    parentCandidates
+  });
   let statusComment = null;
+  let usedParentCommentId = parentCandidates[0] || "";
   try {
-    statusComment = await createThreadReply(
+    const created = await createThreadReplyWithParentFallback(
       config,
       issueId,
-      parentCommentId,
+      parentCandidates,
       formatThinkingBody(issue?.identifier, "Analyzing request")
     );
-  } catch {
+    statusComment = created.created;
+    usedParentCommentId = created.parentId;
+    debugLog(config, "Status comment created", {
+      issueId,
+      statusCommentId: statusComment?.id || "",
+      usedParentCommentId
+    });
+  } catch (error) {
+    debugLog(config, "Status comment creation failed; using best-effort finalize-only path", {
+      issueId,
+      usedParentCommentId,
+      error: error?.message || String(error)
+    });
     return {
       isEnabled: false,
       commentId: "",
+      parentCommentId: usedParentCommentId,
       update: async () => {},
       finalize: async (body) => {
-        try {
-          await createThreadReply(config, issueId, parentCommentId, body);
-        } catch {
-          await createThreadReply(config, issueId, "", body);
-        }
+        await createThreadReplyWithParentFallback(config, issueId, parentCandidates, body);
       }
     };
   }
@@ -909,6 +1104,7 @@ async function createStatusController(config, issue, issueId, parentCommentId) {
   return {
     isEnabled: Boolean(statusComment?.id),
     commentId: statusComment?.id || "",
+    parentCommentId: usedParentCommentId,
     update: async (message, options = {}) => {
       if (!statusComment?.id) {
         return;
@@ -937,22 +1133,18 @@ async function createStatusController(config, issue, issueId, parentCommentId) {
     },
     finalize: async (body) => {
       if (!statusComment?.id) {
-        try {
-          await createThreadReply(config, issueId, parentCommentId, body);
-        } catch {
-          await createThreadReply(config, issueId, "", body);
-        }
+        await createThreadReplyWithParentFallback(config, issueId, parentCandidates, body);
         return;
       }
 
       try {
         await updateThreadReply(config, statusComment.id, body);
       } catch {
-        try {
-          await createThreadReply(config, issueId, parentCommentId, body);
-        } catch {
-          await createThreadReply(config, issueId, "", body);
-        }
+        debugLog(config, "Status comment update failed; creating new threaded reply", {
+          issueId,
+          statusCommentId: statusComment.id
+        });
+        await createThreadReplyWithParentFallback(config, issueId, parentCandidates, body);
       }
     }
   };
@@ -1216,7 +1408,11 @@ async function buildOpinionApplyPlan(config, issue, selectedIds, command, status
       issue,
       updateSelections,
       command.content,
-      buildAiRuntime(status, "Issue update planning")
+      buildAiRuntime(status, "Issue update planning"),
+      {
+        executionPhase: "apply_plan",
+        qualityGoal: "Create a structured, implementation-ready parent issue draft."
+      }
     );
   }
 
@@ -1318,7 +1514,8 @@ async function buildOpinionApplyPlan(config, issue, selectedIds, command, status
       selectedDecisionIds: selectedOptions.map((item) => item.id),
       proposedIssueUpdate,
       subissueDefinitions,
-      warnings
+      warnings,
+      userContext: command.content
     }
   };
 }
@@ -1486,25 +1683,42 @@ async function handleGoCommand(config, issue, status) {
   }
 
   let updateOutcome = null;
-  if (applyPlan.proposedIssueUpdate) {
+  const selectedOptions = ensureArray(applyPlan.selectedOptions);
+  let finalIssueUpdate = applyPlan.proposedIssueUpdate || null;
+  if (selectedOptions.length > 0) {
+    await status.update("Finalizing structured parent issue update", { force: true });
+    finalIssueUpdate = await generateIssueUpdateFromOptionSelections(
+      config,
+      issue,
+      selectedOptions,
+      applyPlan.userContext || "",
+      buildAiRuntime(status, "Go issue finalization"),
+      {
+        executionPhase: "go_execute",
+        qualityGoal: "Produce a complete, structured, implementation-ready issue definition."
+      }
+    );
+  }
+
+  if (finalIssueUpdate) {
     await status.update("Executing planned parent issue update", { force: true });
     if (config.dryRun) {
       updateOutcome = {
         issue: {
           identifier: issue.identifier,
           url: issue.url,
-          title: applyPlan.proposedIssueUpdate.title
+          title: finalIssueUpdate.title
         },
-        changeSummary: applyPlan.proposedIssueUpdate.changeSummary
+        changeSummary: finalIssueUpdate.changeSummary
       };
     } else {
       const updated = await updateIssue(config, issue.id, {
-        title: applyPlan.proposedIssueUpdate.title,
-        description: applyPlan.proposedIssueUpdate.description
+        title: finalIssueUpdate.title,
+        description: finalIssueUpdate.description
       });
       updateOutcome = {
         issue: updated,
-        changeSummary: applyPlan.proposedIssueUpdate.changeSummary
+        changeSummary: finalIssueUpdate.changeSummary
       };
     }
   }
@@ -1517,12 +1731,13 @@ async function handleGoCommand(config, issue, status) {
 
   savePending(issue.id, "applyPlan", {
     ...applyPlan,
-    executedAt: Date.now()
+    executedAt: Date.now(),
+    executedIssueUpdate: finalIssueUpdate
   });
 
   return formatOpinionApplyReply(
     issue,
-    applyPlan.selectedOptions || [],
+    selectedOptions,
     updateOutcome,
     createdIssues,
     config.dryRun,
@@ -1594,7 +1809,20 @@ export async function handleLinearEvent(config, payload) {
   }
 
   const eventData = payload.data;
+  debugLog(config, "Received comment event", {
+    payloadType: payload.type,
+    payloadAction: payload.action,
+    issueId: eventData?.issueId || "",
+    commentId: eventData?.id || "",
+    parentId: compact(eventData?.parent?.id) || compact(eventData?.parentId) || "",
+    userId: eventData?.userId || ""
+  });
+
   if (shouldIgnoreComment(config, eventData)) {
+    debugLog(config, "Ignoring comment by safety rules", {
+      issueId: eventData?.issueId || "",
+      commentId: eventData?.id || ""
+    });
     return { ignored: true, reason: "Comment ignored by safety rules." };
   }
 
@@ -1603,6 +1831,10 @@ export async function handleLinearEvent(config, payload) {
     const isRefinement = isLikelyRefinementComment(eventData.body) &&
       await isCommentInTrackedOpinionThread(config, eventData.issueId, eventData);
     if (!isRefinement) {
+      debugLog(config, "Ignoring comment: not command/refinement", {
+        issueId: eventData?.issueId || "",
+        commentId: eventData?.id || ""
+      });
       return { ignored: true, reason: "Comment did not target agent command surface." };
     }
 
@@ -1618,20 +1850,37 @@ export async function handleLinearEvent(config, payload) {
 
   let issue = null;
   let status = null;
+  const preferredParentId = getDirectReplyParentId(eventData);
   try {
     issue = await fetchIssueContext(config, eventData.issueId);
-    const threadParentId = await resolveThreadParentId(config, eventData);
-    if (!threadParentId) {
+    const threadRootParentId = await resolveThreadRootParentId(config, eventData);
+    const parentCandidates = buildParentCandidates(preferredParentId, threadRootParentId);
+    const initialParentId = parentCandidates[0];
+    debugLog(config, "Resolved thread parents", {
+      issueId: eventData.issueId,
+      preferredParentId,
+      threadRootParentId,
+      parentCandidates
+    });
+    if (!initialParentId) {
       throw new Error("Could not determine thread parent comment id.");
     }
 
-    status = await createStatusController(config, issue, eventData.issueId, threadParentId);
+    status = await createStatusController(
+      config,
+      issue,
+      eventData.issueId,
+      preferredParentId,
+      threadRootParentId
+    );
+    const replyParentId = status.parentCommentId || initialParentId;
+    const replyParentCandidates = buildParentCandidates(replyParentId, threadRootParentId);
     let replyPayload = "";
 
     if (command.kind === CommandKind.OPINION) {
-      replyPayload = await handleOpinionCommand(config, issue, command, threadParentId, status);
+      replyPayload = await handleOpinionCommand(config, issue, command, replyParentId, status);
     } else if (command.kind === CommandKind.SPLIT) {
-      replyPayload = await handleSplitCommand(config, issue, command, threadParentId, status);
+      replyPayload = await handleSplitCommand(config, issue, command, replyParentId, status);
     } else if (command.kind === CommandKind.APPLY) {
       replyPayload = await handleApplyCommand(config, issue, command, status);
     } else if (command.kind === CommandKind.GO) {
@@ -1647,14 +1896,25 @@ export async function handleLinearEvent(config, payload) {
     }
 
     const reply = normalizeReplyPayload(replyPayload);
+    debugLog(config, "Finalizing primary reply", {
+      issueId: eventData.issueId,
+      action: command.kind,
+      hasAdditionalBodies: reply.additionalBodies.length > 0,
+      additionalCount: reply.additionalBodies.length
+    });
     await status.finalize(reply.primaryBody);
 
     const additionalCommentIds = [];
     for (const body of reply.additionalBodies) {
       try {
-        const created = await createThreadReply(config, eventData.issueId, threadParentId, body);
-        if (created?.id) {
-          additionalCommentIds.push(created.id);
+        const created = await createThreadReplyWithParentFallback(
+          config,
+          eventData.issueId,
+          replyParentCandidates,
+          body
+        );
+        if (created?.created?.id) {
+          additionalCommentIds.push(created.created.id);
         }
       } catch {
         // Best effort only for additional comments.
@@ -1669,8 +1929,17 @@ export async function handleLinearEvent(config, payload) {
       }
     }
 
+    debugLog(config, "Event handled successfully", {
+      issue: issue.identifier,
+      action: command.kind
+    });
     return { ignored: false, action: command.kind, issue: issue.identifier };
   } catch (error) {
+    debugLog(config, "Event handling failed", {
+      issueId: eventData?.issueId || "",
+      commentId: eventData?.id || "",
+      error: error?.message || String(error)
+    });
     const errorBody = formatErrorReply(issue?.identifier, error);
     if (status?.finalize) {
       try {
@@ -1679,15 +1948,12 @@ export async function handleLinearEvent(config, payload) {
         // Ignore secondary reporting errors.
       }
     } else if (eventData.issueId && eventData.id) {
-      const threadParentId = (await resolveThreadParentId(config, eventData)) || eventData.id;
+      const threadRootParentId = await resolveThreadRootParentId(config, eventData);
+      const parentCandidates = buildParentCandidates(preferredParentId, threadRootParentId);
       try {
-        await createThreadReply(config, eventData.issueId, threadParentId, errorBody);
+        await createThreadReplyWithParentFallback(config, eventData.issueId, parentCandidates, errorBody);
       } catch {
-        try {
-          await createThreadReply(config, eventData.issueId, "", errorBody);
-        } catch {
-          // Ignore secondary reporting errors.
-        }
+        // Ignore secondary reporting errors.
       }
     }
     return { ignored: false, action: "error", error: error?.message || String(error) };
