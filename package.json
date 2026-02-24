@@ -1,0 +1,16 @@
+{
+  "name": "linear-issue-opinion-agent",
+  "version": "0.1.0",
+  "description": "Linear webhook agent that reviews issue definitions and can create sub-issues.",
+  "type": "module",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}
